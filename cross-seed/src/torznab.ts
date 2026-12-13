@@ -104,15 +104,21 @@ type TorznabCaps = {
 	};
 };
 
+type XmlNode = string | { _?: string; $?: Record<string, string> };
+
 interface TorznabResult {
-	guid: [string];
-	title: [string];
-	prowlarrindexer?: [{ _: string }];
-	jackettindexer?: [{ _: string }];
-	indexer?: [{ _: string }];
-	link: [string];
-	size: [string];
-	pubDate: [string];
+	guid?: XmlNode[];
+	title?: XmlNode[];
+	comments?: XmlNode[];
+	prowlarrindexer?: XmlNode[];
+	jackettindexer?: XmlNode[];
+	indexer?: XmlNode[];
+	link?: XmlNode[];
+	enclosure?: XmlNode[];
+	size?: XmlNode[];
+	pubDate?: XmlNode[];
+	"torznab:attr"?: XmlNode[];
+	"torrent:contentLength"?: XmlNode[];
 }
 
 type TorznabResults = { rss?: { channel?: [] | [{ item?: TorznabResult[] }] } };
@@ -128,29 +134,96 @@ export type CachedSearch = {
 	ids?: ExternalIds;
 };
 
-function parseTorznabResults(
-	xml: TorznabResults,
+/**
+ * xml2js yields a plain string for a text-only element, but an object with
+ * the text under `_` (and attributes under `$`) once the element has
+ * attributes, e.g. <guid isPermaLink="true">.
+ */
+function xmlText(nodes: XmlNode[] | undefined): string | undefined {
+	const node = nodes?.[0];
+	const text = typeof node === "string" ? node : node?._;
+	const trimmed = text?.trim();
+	return trimmed ? trimmed : undefined;
+}
+
+function xmlAttr(
+	nodes: XmlNode[] | undefined,
+	attr: string,
+): string | undefined {
+	const node = nodes?.[0];
+	if (!node || typeof node === "string") return undefined;
+	return node.$?.[attr]?.trim() || undefined;
+}
+
+function torznabAttr(item: TorznabResult, name: string): string | undefined {
+	const attr = item["torznab:attr"]?.find(
+		(node) => typeof node !== "string" && node.$?.name === name,
+	);
+	return attr ? xmlAttr([attr], "value") : undefined;
+}
+
+function parseSize(item: TorznabResult): number | undefined {
+	const sources = [
+		xmlText(item.size),
+		torznabAttr(item, "size"),
+		xmlAttr(item.enclosure, "length"),
+		xmlText(item["torrent:contentLength"]),
+	];
+	for (const source of sources) {
+		if (source === undefined) continue;
+		const size = Number(source);
+		if (Number.isFinite(size) && size > 0) return size;
+	}
+	return undefined;
+}
+
+function parseTorznabItem(
+	item: TorznabResult,
+	indexerId: number,
+): CandidateWithIndexerId | null {
+	const name = xmlText(item.title);
+	const link = xmlText(item.link) ?? xmlAttr(item.enclosure, "url");
+	const guid = xmlText(item.guid) ?? xmlText(item.comments) ?? link;
+	if (!name || !link || !guid) return null;
+	const pubDateText = xmlText(item.pubDate);
+	const pubDate = pubDateText ? new Date(pubDateText).getTime() : NaN;
+	return {
+		guid,
+		name,
+		tracker:
+			xmlText(item.prowlarrindexer) ??
+			xmlText(item.jackettindexer) ??
+			xmlText(item.indexer) ??
+			UNKNOWN_TRACKER,
+		link,
+		size: parseSize(item),
+		pubDate: Number.isNaN(pubDate) ? undefined : pubDate,
+		indexerId,
+	};
+}
+
+export function parseTorznabResults(
+	xml: unknown,
 	indexerId: number,
 ): CandidateWithIndexerId[] {
-	const items = xml?.rss?.channel?.[0]?.item;
+	const items = (xml as TorznabResults | undefined)?.rss?.channel?.[0]?.item;
 	if (!items || !Array.isArray(items)) {
 		return [];
 	}
 
-	return items.map((item) => ({
-		guid: item.guid[0],
-		name: item.title[0],
-		tracker: (
-			item?.prowlarrindexer?.[0]?._ ??
-			item?.jackettindexer?.[0]?._ ??
-			item?.indexer?.[0]?._ ??
-			UNKNOWN_TRACKER
-		).trim(),
-		link: item.link[0],
-		size: Number(item.size[0]),
-		pubDate: new Date(item.pubDate[0]).getTime(),
-		indexerId,
-	}));
+	const candidates: CandidateWithIndexerId[] = [];
+	for (const item of items) {
+		const candidate = parseTorznabItem(item, indexerId);
+		if (candidate) {
+			candidates.push(candidate);
+		} else {
+			logger.verbose({
+				label: Label.TORZNAB,
+				message: `Skipping torznab item without a title, link or guid: ${inspect(item)}`,
+			});
+		}
+	}
+	return candidates;
 }
 
 function parseTorznabCaps(xml: TorznabCaps): Caps {
@@ -445,7 +518,7 @@ export async function* rssPager(
 					},
 					Label.RSS,
 				)
-			).sort(comparing((candidate) => -candidate.pubDate!));
+			).sort(comparing((candidate) => -(candidate.pubDate ?? 0)));
 			if (!currentPageCandidates.length) {
 				(i === 0 ? logger.error : logger.verbose)({
 					label: Label.RSS,
@@ -456,7 +529,7 @@ export async function* rssPager(
 			if (i === 0) {
 				newLastSeenGuid = currentPageCandidates[0].guid;
 				pageBackUntil =
-					currentPageCandidates[0].pubDate! - timeSinceLastRun;
+					(currentPageCandidates[0].pubDate ?? 0) - timeSinceLastRun;
 			}
 		} catch (e) {
 			logger.error({
@@ -478,7 +551,7 @@ export async function* rssPager(
 		}
 		if (!found) {
 			newCandidates = newCandidates.filter(
-				(candidate) => candidate.pubDate! >= pageBackUntil,
+				(candidate) => (candidate.pubDate ?? 0) >= pageBackUntil,
 			);
 		}
 
@@ -819,10 +892,7 @@ async function makeRequest(
 	}
 	const xml = await response.text();
 	const torznabResults: unknown = await xml2js.parseStringPromise(xml);
-	const candidates = parseTorznabResults(
-		torznabResults as TorznabResults,
-		request.indexerId,
-	);
+	const candidates = parseTorznabResults(torznabResults, request.indexerId);
 	if (candidates.length && candidates[0].tracker !== UNKNOWN_TRACKER) {
 		await db("indexer")
 			.where({ id: request.indexerId })
