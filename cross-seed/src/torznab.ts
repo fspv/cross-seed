@@ -502,6 +502,8 @@ export async function* rssPager(
 	const maxPage = 10;
 	const maxCandidates = 10000;
 	let totalCandidates = 0;
+	// Plain RSS feeds ignore limit/offset and return the same page every time
+	const seenGuids = new Set<string>();
 	let i = -1;
 	while (++i < maxPage) {
 		let currentPageCandidates: CandidateWithIndexerId[];
@@ -547,7 +549,11 @@ export async function* rssPager(
 				found = true;
 				break;
 			}
+			if (seenGuids.has(candidate.guid)) break;
 			newCandidates.push(candidate);
+		}
+		for (const candidate of currentPageCandidates) {
+			seenGuids.add(candidate.guid);
 		}
 		if (!found) {
 			newCandidates = newCandidates.filter(
@@ -573,7 +579,7 @@ export async function* rssPager(
 		if (newCandidates.length !== currentPageCandidates.length) {
 			logger.verbose({
 				label: Label.RSS,
-				message: `Paging ${indexer.name ?? indexer.url} stopped at page ${i + 1}: reached last seen guid or pageBackUntil ${humanReadableDate(pageBackUntil)}`,
+				message: `Paging ${indexer.name ?? indexer.url} stopped at page ${i + 1}: reached last seen guid, a repeated page, or pageBackUntil ${humanReadableDate(pageBackUntil)}`,
 			});
 			break;
 		}
